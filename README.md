@@ -31,13 +31,36 @@
 
 ## 安装
 
-1. 在 Harness 的 **Plugins → Add plugin** 中选择本目录（本地目录安装会链接当前 checkout，修改文件后可热重载）。
-2. 也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，目标填本目录的绝对路径。
-3. 安装后刷新页面。插件行 id 为 `include:dsh-hints`。
+前置条件：
 
-Desktop 使用独立保留的 `desktop` profile（`$DSH_HOME/profiles/desktop`），不会继承 Web profile 的插件；在 Desktop 里使用需通过它自己的 **Plugins → Add plugin** 再安装一次。
+- 一个带 Web 界面的组合：Web GUI 或 Desktop。两者都运行完整的 Web 应用，`webServer` 等 Host 服务由组合自带，**不需要单独安装 webServer**。
+- 已配置好可用的模型 provider 和凭据。
+- 本目录在本机可访问（包含 `package.json`、`cordis.patch.yml`、`client.js`）。
 
-依赖带 Web 界面的组合所提供的 `webServer`、`agents`、`llm` 服务，以及一个已配置好凭据的模型路由。
+### Web GUI（`web` profile）
+
+1. 用你平时的方式启动 Web，例如 `dsh web`。
+2. 在左侧打开 **Plugins（插件）** → **Add plugin（添加插件）**。
+3. 选择本目录的根目录，确认安装。
+4. 安装完成后，插件页会出现“输入建议”行，行 id 为 `include:dsh-hints`，并默认启用。
+5. 刷新浏览器页面，让新的 Client bundle 生效。
+6. 打开任意会话，完成一轮对话即可在输入框上方看到建议。
+
+> 让 Agent 代为安装也可以：调用 `plugin_manager` 的 `install_bundle`，`target` 填本目录的绝对路径。
+
+### Desktop（`desktop` profile）
+
+1. 打开 Desktop 应用本身，不要用浏览器访问它的端口。
+2. 在同一个左侧边栏进入 **Plugins（插件）** → **Add plugin（添加插件）**。
+3. 选择同一个本地目录。Desktop 会把它安装到保留的 `$DSH_HOME/profiles/desktop`，与 Web 的 `web` profile 互不继承；两个 profile 需要各装一次。
+4. 安装完成后刷新 Desktop 窗口（或重启应用），让新的 Client bundle 生效。
+5. 在插件页确认“输入建议”行已启用。
+
+### 验证安装
+
+- 插件页能看到“输入建议”行和对应图标；
+- 完成一轮对话后，输入框上方出现 1–3 条建议；
+- 点击建议能插入到光标处，按 Tab 应用第一条，行末“换一批”按钮可用。
 
 ## 工作原理
 
