@@ -8,7 +8,7 @@
  * the Session runs.
  */
 window.__ModuleLoader__.load({
-  id: '@local/dsh-hints',
+  id: 'dsh-hints',
   factory(require) {
     const React = require('react')
     const h = React.createElement

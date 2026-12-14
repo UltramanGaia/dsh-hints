@@ -37,7 +37,13 @@
 - 已配置好可用的模型 provider 和凭据。
 - 本目录在本机可访问（包含 `package.json`、`cordis.patch.yml`、`client.js`）。
 
-### Web GUI（`web` profile）
+### 从 npm 安装（包发布后）
+
+包名是 `dsh-hints`。发布后可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-hints`（或 `dsh-hints@0.1.0` 精确版本），把包装入当前 profile 并选中对应 bundle。
+
+Web 与 Desktop 的 profile 相互独立，两边需要各执行一次。
+
+### 本地目录安装（开发）：Web GUI（`web` profile）
 
 1. 用你平时的方式启动 Web，例如 `dsh web`。
 2. 在左侧打开 **Plugins（插件）** → **Add plugin（添加插件）**。
@@ -48,7 +54,7 @@
 
 > 让 Agent 代为安装也可以：调用 `plugin_manager` 的 `install_bundle`，`target` 填本目录的绝对路径。
 
-### Desktop（`desktop` profile）
+### 本地目录安装（开发）：Desktop（`desktop` profile）
 
 1. 打开 Desktop 应用本身，不要用浏览器访问它的端口。
 2. 在同一个左侧边栏进入 **Plugins（插件）** → **Add plugin（添加插件）**。
@@ -157,5 +163,16 @@ node --check client.js
 ```
 
 修改 `client.js` 后需要让 profile 重新组合（`set_plugin` 对应 `include:dsh-hints` 行并保持 `enabled: true`），再刷新页面；Host 改动会随重组立即生效。
+
+### 打包与发布
+
+没有编译步骤：Host 半和浏览器半都是直接发布的普通 ESM 文件。发布前检查包内容，然后推送：
+
+```bash
+npm pack --dry-run   # 确认文件清单
+npm publish          # 需要先在本机 npm login
+```
+
+包名 `dsh-hints` 是无 scope 的公共包，`engines.dsh` 声明为 `^0.2.3-alpha.2`。
 
 主要可调常量都在 `index.js` 顶部：`MAX_SUGGESTIONS`、`MAX_REJECTED`、`MAX_TRANSCRIPT_CHARS`、`MAX_MESSAGE_CHARS`、`GENERATION_TIMEOUT_MS`，以及 `generateSuggestions()` 里的 `maxTokens`。
