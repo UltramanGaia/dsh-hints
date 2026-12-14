@@ -1,23 +1,118 @@
-# Composer hints
+# 输入建议（Composer hints）
 
-Suggests 1-3 next user prompts above the composer after a turn ends, most
-recommended first. Clicking a suggestion fills the composer; pressing Tab in
-the empty composer fills the first one.
+在一轮对话结束时，用会话自己的模型在后台生成 1–3 条“接下来可以这样问”的建议，居中显示在输入框正上方。点击即可填入；按 Tab 应用第一条。建议复用 `ctx.llm`，推理档压到模型最低档。
 
-The suggestions come from one extra model call per completed turn, made
-through `ctx.llm` on the Session's own provider/model route with the lowest
-reasoning effort that route advertises (no explicit effort when the adapter
-reports none). The Host starts that call in the background as soon as the turn
-ends, and caches the result per Session and turn, so several tabs or a page
-reload do not call the model twice for one turn. Nothing is shown until the
-suggestions are ready.
+> DSH Web GUI 插件，同时包含 Host 半和浏览器半。
 
-Selecting an option replaces a previously selected one; from any other draft it
-is inserted at the caret instead, leaving existing text untouched. Tab applies
-the first option the same way. The row hides while the agent runs. Suggestions
-are not written to the Session log; they are regenerated after a Harness
-restart (or generated on demand when an old idle Session is opened).
+## 行为
 
-This bundle serves a `POST /dsh-hints/suggest` endpoint for its browser half.
-The endpoint accepts only an authenticated owner peer and returns the cached
-suggestions for the Session's latest completed turn.
+- **出现时机**：每轮对话结束（`turn/end`）后 Host 立即在后台生成，生成完成后才显示；生成期间不显示占位或“正在生成”提示。
+- **显示位置**：输入框上方的 dock 行（`conversation.input.dock`），整行居中。
+- **数量与顺序**：1–3 条，按模型推荐顺序排列；编辑器聚焦时第一条带 `Tab` 键提示（触屏上隐藏）。
+- **点击建议**：
+  - 如果当前输入框内容正好等于任意一条建议（说明刚选过），则**替换**为新建议；
+  - 否则**插入到光标处**，不改动已有文字。点击不会抢走编辑器焦点，插入位置就是真实光标位置。
+- **Tab**：输入框聚焦时应用第一条，规则与点击一致。草稿为空时即直接填入。
+- **隐藏**：Agent 运行中隐藏；生成失败或没有建议时不显示。
+- **选中态**：当前草稿等于某条建议时，该条显示品牌色描边、混合背景、左侧圆点和加粗字重。
+- **窄屏**：建议自动换行并保持居中；触屏点击目标至少 44px 高。
+
+## 安装
+
+1. 在 Harness 的 **Plugins → Add plugin** 中选择本目录（本地目录安装会链接当前 checkout，修改文件后可热重载）。
+2. 也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，目标填本目录的绝对路径。
+3. 安装后刷新页面。插件行 id 为 `include:dsh-hints`。
+
+依赖 Web profile 的 `webServer`、`agents`、`llm` 服务，以及一个已配置好凭据的模型路由。
+
+## 工作原理
+
+### Host 半（`index.js`）
+
+- 监听 `session/event` 的 `turn/end`，跳过 subagent 会话，用 `queueMicrotask` 启动后台生成。
+- 生成时：
+  - 从该会话最近一次 `request/header` 取出实际使用的 `provider` / `model`；
+  - `ctx.llm.resolveModelInfo()` 读取模型能力，取 `reasoning.efforts[0]`（最弱档）作为 `reasoningEffort`；模型不提供档位时省略，走 provider 默认；
+  - 取最近若干条 user/assistant 消息拼成上下文（单条 ≤1500 字符，总计 ≤6000 字符）；
+  - 调用 `ctx.llm.stream()`，`maxTokens: 400`，要求只返回 JSON 字符串数组；
+  - 解析、去重、清洗后最多保留 3 条。
+- 结果按 `session + turn` 缓存在 Host 内存中；同一轮多个标签页或刷新只调用一次模型。缓存最多保留 32 个会话。
+- 若浏览器在 `turn/end` 落盘前就发起请求，Host 最多等待 5 秒让当前轮关闭。
+- 子会话（`origin: subagent`）、没有发生过模型请求的会话不生成。
+
+### 浏览器半（`client.js`）
+
+- 注册到 `conversation.input.dock`（`order: 30`），位于输入框上方。
+- 会话空闲时向 `POST /dsh-hints/suggest` 取回该轮缓存结果；运行中不请求并清空旧建议。
+- 点击/Tab 通过 slot 提供的 `inputActions.captureInsertion()` / `insertText()` / `setDraft()` 修改草稿；用 `[data-composer-input]` 判断编辑器焦点、恢复焦点。
+- 文案通过 `ctx.locale` 命名空间 `hints` 提供中英文；样式只使用 `--dsw-alias-*` 主题变量。
+
+### 接口
+
+```http
+POST /dsh-hints/suggest
+Content-Type: application/json
+
+{ "sessionId": "session-..." }
+```
+
+返回：
+
+```json
+{ "status": "ready", "turn": 3, "suggestions": ["...", "...", "..."] }
+```
+
+`status` 为 `ready` / `empty` / `pending` / `error`。接口要求已认证的 owner 请求；未认证返回 401，非 owner 返回 403，会话不活跃返回 404。响应 `cache-control: no-store`。
+
+## 长度约束
+
+| 项目 | 值 | 是否强制 |
+|---|---|---|
+| 每条建议提示词要求 | 少于 60 字符 | 仅提示词 |
+| 每条建议硬上限 | 200 字符 | 是，超出丢弃 |
+| 建议数量 | 最多 3 条 | 是 |
+| 输出 token | 400 | 是 |
+| 单条上下文消息 | 1500 字符 | 是 |
+| 上下文总量 | 6000 字符 | 是 |
+| 请求体 | 16 KiB | 是 |
+| 生成超时 | 30 秒 | 是 |
+
+UI 超出宽度会省略号截断，悬停可看全文。
+
+## 成本与数据
+
+- 每完成一轮会多一次小模型请求：最低推理档、最多 400 输出 token，并使用会话原本的 provider/model 路由。
+- 只把该会话最近的消息片段发送给该会话自己的模型服务，不发送到其他位置。
+- 建议**不写入会话日志**，只存在 Host 内存；Harness 重启后按需重新生成。页面关闭后重新打开，会向 Host 取该轮缓存或按需生成。
+- 不使用工具、不修改会话内容，也不会自行发送消息。
+
+## 已知限制
+
+- 仅适用于 Web GUI（需要 `webServer`）。
+- 只在 Host 进程内缓存；重启、切换 Host 后需要重新生成。
+- 生成失败时静默不显示，不提供重试按钮。
+- Tab 只在输入框获得焦点时生效，避免劫持页面级键盘导航。
+- 打开很久以前的空闲会话时，会在打开后按需生成一次。
+
+## 文件结构
+
+```
+index.js          Host 半：后台生成、缓存、HTTP 接口
+client.js         浏览器半：dock 渲染、点击/Tab、样式与文案
+cordis.patch.yml  插件行（id: dsh-hints）
+locale/           Plugins 页面显示用的 en/zh 元数据
+icon.svg          插件图标
+package.json      包清单（dsh.bundle + dsh.client）
+README.md         本文件
+```
+
+## 开发与调试
+
+```bash
+node --check index.js
+node --check client.js
+```
+
+修改 `client.js` 后需要让 profile 重新组合（`set_plugin` 对应 `include:dsh-hints` 行并保持 `enabled: true`），再刷新页面；Host 改动会随重组立即生效。
+
+主要可调常量都在 `index.js` 顶部：`MAX_SUGGESTIONS`、`MAX_TRANSCRIPT_CHARS`、`MAX_MESSAGE_CHARS`、`GENERATION_TIMEOUT_MS`，以及 `generateSuggestions()` 里的 `maxTokens`。
