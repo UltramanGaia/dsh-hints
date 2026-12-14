@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-hints
+      name: '@local/dsh-hints'
