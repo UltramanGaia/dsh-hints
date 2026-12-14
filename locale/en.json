@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Composer hints",
-    "description": "Shows 1-3 suggested next prompts above the composer after a turn ends. Click one to fill the composer, or press Tab to use the first suggestion. Hides while the agent runs and while the composer has text."
+    "description": "Shows 1-3 suggested next prompts above the composer after a turn ends. Click one to insert it at the caret (or replace a chosen suggestion), press Tab to use the first, or refresh for another batch. Hides while the agent runs."
   }
 }

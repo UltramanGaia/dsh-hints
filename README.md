@@ -35,7 +35,9 @@
 2. 也可以让 Agent 调用 `plugin_manager` 的 `install_bundle`，目标填本目录的绝对路径。
 3. 安装后刷新页面。插件行 id 为 `include:dsh-hints`。
 
-依赖 Web profile 的 `webServer`、`agents`、`llm` 服务，以及一个已配置好凭据的模型路由。
+Desktop 使用独立保留的 `desktop` profile（`$DSH_HOME/profiles/desktop`），不会继承 Web profile 的插件；在 Desktop 里使用需通过它自己的 **Plugins → Add plugin** 再安装一次。
+
+依赖带 Web 界面的组合所提供的 `webServer`、`agents`、`llm` 服务，以及一个已配置好凭据的模型路由。
 
 ## 工作原理
 
@@ -105,7 +107,8 @@ UI 超出宽度会省略号截断，悬停可看全文。
 
 ## 已知限制
 
-- 仅适用于 Web GUI（需要 `webServer`）。
+- 需要带 Web 界面的组合（`webServer`）：Web 与 Desktop 都运行完整 Web 应用，因此都可用；纯 headless / CLI / ACP 没有该界面，Host 半不会激活。
+- Desktop 使用独立 profile，需在 Desktop 中单独安装。
 - 只在 Host 进程内缓存；重启、切换 Host 后需要重新生成。
 - 生成失败时静默不显示，不提供重试按钮。
 - Tab 只在输入框获得焦点时生效，避免劫持页面级键盘导航。
