@@ -12,17 +12,19 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useState } = React
+    const { useEffect, useRef, useState } = React
 
     const en = {
       group: 'Suggested replies',
       tab: 'Tab',
       firstHint: 'Press Tab to use the first suggestion',
+      refresh: 'Try other suggestions',
     }
     const zh = {
       group: '接下来可以这样问',
       tab: 'Tab',
       firstHint: '按 Tab 填入第一个建议',
+      refresh: '换一批',
     }
 
     const CSS = `
@@ -35,7 +37,13 @@ window.__ModuleLoader__.load({
 .dsh-hints-chip[aria-pressed="true"]:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 30%,transparent)}
 .dsh-hints-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-hints-kbd{flex:none;padding:1px 5px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4}
-@media (pointer:coarse){.dsh-hints-chip{min-height:44px}.dsh-hints-kbd{display:none}}
+.dsh-hints-refresh{flex:none;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+.dsh-hints-refresh:hover{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
+.dsh-hints-refresh:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.dsh-hints-refresh:disabled{opacity:.6;cursor:default}
+.dsh-hints-spin{animation:dsh-hints-spin .9s linear infinite}
+@keyframes dsh-hints-spin{to{transform:rotate(360deg)}}
+@media (pointer:coarse){.dsh-hints-chip{min-height:44px}.dsh-hints-kbd{display:none}.dsh-hints-refresh{width:44px;height:44px}}
 `
 
     const ENDPOINT = '/dsh-hints/suggest'
@@ -47,13 +55,14 @@ window.__ModuleLoader__.load({
      * @param sessionId - the open Session.
      * @param signal - aborts a superseded request.
      * @param retry - how many pending answers to wait through.
+     * @param refresh - reject the current batch and ask for a new one.
      * @returns suggestion strings in recommendation order.
      */
-    async function requestSuggestions(sessionId, signal, retry) {
+    async function requestSuggestions(sessionId, signal, retry, refresh = false) {
       const response = await fetch(new URL(ENDPOINT, window.location.origin).href, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId }),
+        body: JSON.stringify(refresh ? { sessionId, refresh: true } : { sessionId }),
         credentials: 'same-origin',
         signal,
       })
@@ -62,7 +71,7 @@ window.__ModuleLoader__.load({
       if (value?.status === 'pending' && retry < MAX_RETRIES) {
         await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS))
         if (signal.aborted) return []
-        return requestSuggestions(sessionId, signal, retry + 1)
+        return requestSuggestions(sessionId, signal, retry + 1, refresh)
       }
       const items = Array.isArray(value?.suggestions) ? value.suggestions : []
       return items.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 3)
@@ -109,6 +118,12 @@ window.__ModuleLoader__.load({
       const running = useSessionStatus(statuses => statuses.get(sessionId)?.running)
       const [items, setItems] = useState([])
       const [editorFocused, setEditorFocused] = useState(false)
+      const [refreshing, setRefreshing] = useState(false)
+      const refreshController = useRef(null)
+
+      useEffect(() => () => {
+        if (refreshController.current !== null) refreshController.current.abort()
+      }, [])
 
       useEffect(() => {
         const syncFocus = () => {
@@ -142,6 +157,11 @@ window.__ModuleLoader__.load({
         return () => {
           cancelled = true
           controller.abort()
+          if (refreshController.current !== null) {
+            refreshController.current.abort()
+            refreshController.current = null
+          }
+          setRefreshing(false)
         }
       }, [sessionId, running])
 
@@ -163,6 +183,19 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKeyDown, true)
       }, [visible, items, inputActions, draft])
 
+      const onRefresh = () => {
+        if (refreshing) return
+        const controller = new AbortController()
+        refreshController.current = controller
+        setRefreshing(true)
+        requestSuggestions(sessionId, controller.signal, 0, true).then((next) => {
+          if (!controller.signal.aborted) setItems(next)
+        }).catch(() => {}).finally(() => {
+          if (refreshController.current === controller) refreshController.current = null
+          if (!controller.signal.aborted) setRefreshing(false)
+        })
+      }
+
       if (!visible) return null
       const label = typeof t === 'function' ? t('group') : 'Suggested replies'
       const selectedIndex = items.indexOf(draft)
@@ -183,6 +216,30 @@ window.__ModuleLoader__.load({
           index === 0 && tabHint
             ? h('kbd', { className: 'dsh-hints-kbd', 'aria-hidden': true }, typeof t === 'function' ? t('tab') : 'Tab')
             : null)),
+          h('button', {
+            key: 'refresh',
+            type: 'button',
+            className: 'dsh-hints-refresh',
+            title: typeof t === 'function' ? t('refresh') : 'Try other suggestions',
+            'aria-label': typeof t === 'function' ? t('refresh') : 'Try other suggestions',
+            'aria-busy': refreshing,
+            disabled: refreshing,
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: onRefresh,
+          }, h('svg', {
+            viewBox: '0 0 24 24',
+            width: 14,
+            height: 14,
+            fill: 'none',
+            stroke: 'currentColor',
+            'stroke-width': 2,
+            'stroke-linecap': 'round',
+            'stroke-linejoin': 'round',
+            'aria-hidden': true,
+            className: refreshing ? 'dsh-hints-spin' : undefined,
+          },
+          h('path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }),
+          h('path', { d: 'M21 3v6h-6' }))),
         ))
     }
 

@@ -4,7 +4,7 @@
 
 > DSH Web GUI 插件，同时包含 Host 半和浏览器半。
 
-![一轮回答结束后，输入框上方显示三条建议，第一条带 Tab 提示](docs/screenshot.png)
+![一轮回答结束后，输入框上方显示三条建议，第一条带 Tab 提示，行末是换一批按钮](docs/screenshot.png)
 
 ## 行为
 
@@ -15,6 +15,7 @@
   - 如果当前输入框内容正好等于任意一条建议（说明刚选过），则**替换**为新建议；
   - 否则**插入到光标处**，不改动已有文字。点击不会抢走编辑器焦点，插入位置就是真实光标位置。
 - **Tab**：输入框聚焦时应用第一条，规则与点击一致。草稿为空时即直接填入。
+- **换一批**：建议行末端的刷新按钮把当前这批（以及本轮此前被换掉的）建议作为“已拒绝”反馈给模型，要求给出明显不同的选项，并过滤掉重复项。刷新期间按钮转圈并禁用。
 - **隐藏**：Agent 运行中隐藏；生成失败或没有建议时不显示。
 - **选中态**：当前草稿等于某条建议时，该条显示品牌色描边、混合背景、左侧圆点和加粗字重。
 - **窄屏**：建议自动换行并保持居中；触屏点击目标至少 44px 高。
@@ -38,6 +39,7 @@
   - 取最近若干条 user/assistant 消息拼成上下文（单条 ≤1500 字符，总计 ≤6000 字符）；
   - 调用 `ctx.llm.stream()`，`maxTokens: 400`，要求只返回 JSON 字符串数组；
   - 解析、去重、清洗后最多保留 3 条。
+- 点击“换一批”时，Host 把当前批次与本轮累计的已拒绝选项一起传给模型，要求避开这些内容；新结果会过滤掉重复项，若模型只重复了旧内容则保留原批次。
 - 结果按 `session + turn` 缓存在 Host 内存中；同一轮多个标签页或刷新只调用一次模型。缓存最多保留 32 个会话。
 - 若浏览器在 `turn/end` 落盘前就发起请求，Host 最多等待 5 秒让当前轮关闭。
 - 子会话（`origin: subagent`）、没有发生过模型请求的会话不生成。
@@ -58,6 +60,8 @@ Content-Type: application/json
 { "sessionId": "session-..." }
 ```
 
+`refresh` 设为 `true` 时表示“换一批”：Host 会带上本轮已拒绝的建议重新生成。
+
 返回：
 
 ```json
@@ -77,6 +81,7 @@ Content-Type: application/json
 | 单条上下文消息 | 1500 字符 | 是 |
 | 上下文总量 | 6000 字符 | 是 |
 | 请求体 | 16 KiB | 是 |
+| 已拒绝建议回传 | 最近 9 条 | 是 |
 | 生成超时 | 30 秒 | 是 |
 
 UI 超出宽度会省略号截断，悬停可看全文。
@@ -84,6 +89,7 @@ UI 超出宽度会省略号截断，悬停可看全文。
 ## 成本与数据
 
 - 每完成一轮会多一次小模型请求：最低推理档、最多 400 输出 token，并使用会话原本的 provider/model 路由。
+- 每次点击“换一批”再加一次同规格请求；被拒绝选项最多保留最近 9 条随请求发送。
 - 只把该会话最近的消息片段发送给该会话自己的模型服务，不发送到其他位置。
 - 建议**不写入会话日志**，只存在 Host 内存；Harness 重启后按需重新生成。页面关闭后重新打开，会向 Host 取该轮缓存或按需生成。
 - 不使用工具、不修改会话内容，也不会自行发送消息。
@@ -117,4 +123,4 @@ node --check client.js
 
 修改 `client.js` 后需要让 profile 重新组合（`set_plugin` 对应 `include:dsh-hints` 行并保持 `enabled: true`），再刷新页面；Host 改动会随重组立即生效。
 
-主要可调常量都在 `index.js` 顶部：`MAX_SUGGESTIONS`、`MAX_TRANSCRIPT_CHARS`、`MAX_MESSAGE_CHARS`、`GENERATION_TIMEOUT_MS`，以及 `generateSuggestions()` 里的 `maxTokens`。
+主要可调常量都在 `index.js` 顶部：`MAX_SUGGESTIONS`、`MAX_REJECTED`、`MAX_TRANSCRIPT_CHARS`、`MAX_MESSAGE_CHARS`、`GENERATION_TIMEOUT_MS`，以及 `generateSuggestions()` 里的 `maxTokens`。

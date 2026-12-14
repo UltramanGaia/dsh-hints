@@ -17,6 +17,7 @@ const MAX_BODY_BYTES = 16 * 1024
 const GENERATION_TIMEOUT_MS = 30_000
 const TURN_CLOSE_WAIT_MS = 5_000
 const MAX_SUGGESTIONS = 3
+const MAX_REJECTED = 9
 const MAX_TRANSCRIPT_CHARS = 6_000
 const MAX_MESSAGE_CHARS = 1_500
 
@@ -101,9 +102,12 @@ async function handleRequest(ctx, cache, req, res, peer) {
     sendJson(res, 200, { status: 'empty', suggestions: [] })
     return
   }
+  const refresh = body?.refresh === true
   let result
   try {
-    result = await suggestionsFor(ctx, cache, agent)
+    result = refresh
+      ? await refreshSuggestions(ctx, cache, agent)
+      : await suggestionsFor(ctx, cache, agent)
   } catch (error) {
     ctx.logger.warn('dsh-hints: suggestion generation failed', error)
     result = { status: 'error', turn: 0, suggestions: [] }
@@ -120,30 +124,89 @@ async function handleRequest(ctx, cache, req, res, peer) {
  */
 async function suggestionsFor(ctx, cache, agent) {
   const session = agent.session
-  if (ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null) {
-    const closed = await waitForTurnClosed(ctx, session, TURN_CLOSE_WAIT_MS)
-    if (!closed) {
-      return { status: 'pending', turn: ctx.agents.turnBoundaryOf(session).lastTurn, suggestions: [] }
-    }
+  const turn = await currentTurn(ctx, session)
+  if (turn === null) {
+    return { status: 'pending', turn: ctx.agents.turnBoundaryOf(session).lastTurn, suggestions: [] }
   }
-  const turn = ctx.agents.turnBoundaryOf(session).lastTurn
   if (turn === 0) return { status: 'empty', turn: 0, suggestions: [] }
 
   const sessionId = session.id
   const cached = cache.get(sessionId)
   if (cached !== undefined && cached.turn === turn) {
-    const suggestions = await cached.promise
+    await (cached.refreshPromise ?? cached.promise)
+    return { status: cached.suggestions.length === 0 ? 'empty' : 'ready', turn, suggestions: cached.suggestions }
+  }
+
+  const entry = { turn, suggestions: [], rejected: [], promise: undefined, refreshPromise: undefined }
+  entry.promise = generateSuggestions(ctx, session, []).then((suggestions) => {
+    entry.suggestions = suggestions
+    return suggestions
+  })
+  cache.set(sessionId, entry)
+  pruneCache(cache)
+  const suggestions = await entry.promise
+  if (suggestions.length === 0 && cache.get(sessionId) === entry) cache.delete(sessionId)
+  return { status: suggestions.length === 0 ? 'empty' : 'ready', turn, suggestions }
+}
+
+/**
+ * Replace the current batch after the user rejected it: the rejected options
+ * are fed back to the model, and repeats of them are filtered out.
+ * @param ctx - Host plugin context.
+ * @param cache - per-Session turn cache.
+ * @param agent - live Agent that owns the Session.
+ * @returns status, turn and the new suggestions.
+ */
+async function refreshSuggestions(ctx, cache, agent) {
+  const session = agent.session
+  const turn = await currentTurn(ctx, session)
+  if (turn === null) {
+    return { status: 'pending', turn: ctx.agents.turnBoundaryOf(session).lastTurn, suggestions: [] }
+  }
+  if (turn === 0) return { status: 'empty', turn: 0, suggestions: [] }
+
+  const sessionId = session.id
+  const entry = cache.get(sessionId)
+  if (entry === undefined || entry.turn !== turn || entry.suggestions.length === 0) {
+    return suggestionsFor(ctx, cache, agent)
+  }
+  if (entry.refreshPromise !== undefined) {
+    const suggestions = await entry.refreshPromise
     return { status: suggestions.length === 0 ? 'empty' : 'ready', turn, suggestions }
   }
 
-  const promise = generateSuggestions(ctx, session).then((suggestions) => {
-    if (suggestions.length === 0 && cache.get(sessionId)?.promise === promise) cache.delete(sessionId)
-    return suggestions
+  const previous = entry.suggestions
+  const rejected = [...entry.rejected, ...previous].slice(-MAX_REJECTED)
+  entry.refreshPromise = generateSuggestions(ctx, session, rejected).then((next) => {
+    const fresh = next.filter(item => !rejected.some(old => old.toLowerCase() === item.toLowerCase()))
+    // Keep the previous batch when the call failed or only repeated rejected text.
+    if (fresh.length > 0) {
+      entry.suggestions = fresh
+      entry.rejected = rejected
+    }
+    entry.refreshPromise = undefined
+    return entry.suggestions
+  }).catch((error) => {
+    entry.refreshPromise = undefined
+    ctx.logger.debug?.('dsh-hints: refresh failed', error)
+    return entry.suggestions
   })
-  cache.set(sessionId, { turn, promise })
-  pruneCache(cache)
-  const suggestions = await promise
+  const suggestions = await entry.refreshPromise
   return { status: suggestions.length === 0 ? 'empty' : 'ready', turn, suggestions }
+}
+
+/**
+ * Latest closed turn, waiting briefly for a turn/end that is still landing.
+ * @param ctx - Host plugin context.
+ * @param session - Session to observe.
+ * @returns the turn number, or null while the Session is still running.
+ */
+async function currentTurn(ctx, session) {
+  if (ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null) {
+    const closed = await waitForTurnClosed(ctx, session, TURN_CLOSE_WAIT_MS)
+    if (!closed) return null
+  }
+  return ctx.agents.turnBoundaryOf(session).lastTurn
 }
 
 /**
@@ -179,9 +242,10 @@ async function waitForTurnClosed(ctx, session, timeoutMs) {
  * effort the model advertises.
  * @param ctx - Host plugin context.
  * @param session - Session whose latest completed turn supplies context.
+ * @param rejected - suggestions the user already rejected for this turn.
  * @returns 1-3 suggestion strings, or an empty array.
  */
-async function generateSuggestions(ctx, session) {
+async function generateSuggestions(ctx, session, rejected) {
   const header = session.requestHeader()
   if (header === undefined) return []
   const provider = header.config.provider
@@ -213,7 +277,9 @@ async function generateSuggestions(ctx, session) {
         role: 'user',
         content: [{
           type: 'text',
-          text: `Conversation so far:\n\n${transcript}\n\n---\nSuggest the next 1-3 user messages.`,
+          text: rejected.length === 0
+            ? `Conversation so far:\n\n${transcript}\n\n---\nSuggest the next 1-3 user messages.`
+            : `Conversation so far:\n\n${transcript}\n\n---\nThe user rejected these earlier suggestions:\n${rejected.map(item => `- ${item}`).join('\n')}\n\nSuggest 1-3 noticeably different user messages. Do not repeat or lightly reword any rejected suggestion.`,
         }],
       }],
       maxTokens: 400,
