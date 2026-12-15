@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
 
     const ENDPOINT = '/dsh-hints/suggest'
     const RETRY_DELAY_MS = 800
-    const MAX_RETRIES = 4
+    const MAX_RETRIES = 6
 
     /**
      * Request suggestions for the Session's latest completed turn.

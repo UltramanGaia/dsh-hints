@@ -20,6 +20,7 @@ const MAX_SUGGESTIONS = 3
 const MAX_REJECTED = 9
 const MAX_TRANSCRIPT_CHARS = 6_000
 const MAX_MESSAGE_CHARS = 1_500
+const GOAL_SETTLE_MS = 400
 
 const SYSTEM_PROMPT = [
   'You suggest what the user may want to say next in a conversation with an AI assistant.',
@@ -35,24 +36,65 @@ const SYSTEM_PROMPT = [
  * @param ctx - Host plugin context.
  */
 export function apply(ctx) {
-  /** sessionId -> { turn, promise } for the one generation of that turn. */
+  /** sessionId -> { turn, suggestions, rejected, promise, refreshPromise } for the current turn. */
   const cache = new Map()
+  /** sessionId -> timer that may start the next background generation. */
+  const scheduled = new Map()
 
-  ctx.effect(() => () => { cache.clear() }, 'dsh-hints: suggestion cache')
+  const cancel = (sessionId) => {
+    const timer = scheduled.get(sessionId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    scheduled.delete(sessionId)
+  }
 
-  // Start one background generation as soon as a turn closes, so a browser
-  // that asks when the Session goes idle usually finds the answer ready.
-  ctx.on('session/event', (session, event) => {
-    if (event.type !== 'turn/end') return
-    if (session.header.origin === 'subagent') return
-    if (ctx.agents.get(session.id) === undefined) return
-    queueMicrotask(() => {
+  const schedule = (session, delayMs, force = false) => {
+    cancel(session.id)
+    const timer = setTimeout(() => {
+      scheduled.delete(session.id)
       const agent = ctx.agents.get(session.id)
       if (agent === undefined) return
+      if (agent.session.header.origin === 'subagent') return
+      if (ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq !== null) return
+      if (!force && willAutoContinue(ctx, agent)) return
       suggestionsFor(ctx, cache, agent).catch((error) => {
         ctx.logger.debug?.('dsh-hints: background generation failed', error)
       })
-    })
+    }, delayMs)
+    scheduled.set(session.id, timer)
+  }
+
+  ctx.effect(() => () => {
+    cache.clear()
+    for (const timer of scheduled.values()) clearTimeout(timer)
+    scheduled.clear()
+  }, 'dsh-hints: suggestion cache')
+
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start') {
+      cancel(session.id)
+      return
+    }
+    if (event.type !== 'turn/end') return
+    if (session.header.origin === 'subagent') return
+    const agent = ctx.agents.get(session.id)
+    if (agent === undefined) return
+    // A goal that will start another round must not show hints between rounds.
+    // A max-tokens stop disarms the driver without a durable goal change, so it
+    // still gets a batch.
+    const reason = event.data?.reason?.kind
+    if (reason !== 'max-tokens' && willAutoContinue(ctx, agent)) return
+    schedule(session, 0, reason === 'max-tokens')
+  })
+
+  // A durable goal stop (pause, complete, block, clear) can happen while the
+  // Session is already idle, with no following turn/end of its own.
+  ctx.on('goal/changed', ({ agent }) => {
+    const session = agent.session
+    if (session.header.origin === 'subagent') return
+    if (willAutoContinue(ctx, agent)) return
+    if (ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null) return
+    schedule(session, GOAL_SETTLE_MS)
   })
 
   ctx.effect(() => ctx.webServer.register({
@@ -102,6 +144,14 @@ async function handleRequest(ctx, cache, req, res, peer) {
     sendJson(res, 200, { status: 'empty', suggestions: [] })
     return
   }
+  if (willAutoContinue(ctx, agent)) {
+    sendJson(res, 200, {
+      status: 'pending',
+      turn: ctx.agents.turnBoundaryOf(agent.session).lastTurn,
+      suggestions: [],
+    })
+    return
+  }
   const refresh = body?.refresh === true
   let result
   try {
@@ -113,6 +163,23 @@ async function handleRequest(ctx, cache, req, res, peer) {
     result = { status: 'error', turn: 0, suggestions: [] }
   }
   sendJson(res, 200, result)
+}
+
+/**
+ * Whether the goal driver will start another round at the next idle point.
+ * Only an active, armed goal with remaining rounds is treated as continuing;
+ * paused, blocked, complete, cleared, or disarmed goals are stops.
+ * @param ctx - Host plugin context.
+ * @param agent - live Agent that owns the Session.
+ * @returns true while automatic continuation is still pending.
+ */
+function willAutoContinue(ctx, agent) {
+  const goals = ctx.get('goals')
+  const view = goals?.get?.(agent)
+  return view !== undefined
+    && view.phase === 'active'
+    && view.activation === 'armed'
+    && view.roundsStarted < view.maxGoalRounds
 }
 
 /**
