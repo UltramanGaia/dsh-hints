@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
       autoStart: 'Start',
       autoCancel: 'Cancel',
       autoRunning: 'Auto-run',
+      autoFinishing: 'Finishing round',
       autoStop: 'Stop',
       autoNeedEmpty: 'Clear the composer before starting.',
     }
@@ -41,6 +42,7 @@ window.__ModuleLoader__.load({
       autoStart: '开始',
       autoCancel: '取消',
       autoRunning: '自动推进中',
+      autoFinishing: '等待本轮回答',
       autoStop: '停止',
       autoNeedEmpty: '请先清空输入框再开始。',
     }
@@ -165,10 +167,12 @@ window.__ModuleLoader__.load({
       const refreshController = useRef(null)
       const autoArmedRef = useRef(false)
       const autoSubmittedRef = useRef(false)
+      const autoFinalRunningRef = useRef(false)
 
       const stopAuto = () => {
         autoArmedRef.current = false
         autoSubmittedRef.current = false
+        autoFinalRunningRef.current = false
         setAutoRun(null)
       }
 
@@ -181,6 +185,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         autoArmedRef.current = false
         autoSubmittedRef.current = false
+        autoFinalRunningRef.current = false
         setAutoRun(null)
         setAutoOpen(false)
       }, [sessionId])
@@ -235,6 +240,21 @@ window.__ModuleLoader__.load({
         if (pendingInteraction != null) stopAuto()
       }, [autoRun, pendingInteraction])
 
+      // Keep the final round's status until that answer finishes, then release it
+      // so the next batch can render.
+      useEffect(() => {
+        if (autoRun === null || !autoRun.finishing) return
+        if (running === true) {
+          autoFinalRunningRef.current = true
+          return
+        }
+        if (running === false && autoFinalRunningRef.current) {
+          autoFinalRunningRef.current = false
+          autoSubmittedRef.current = false
+          setAutoRun(null)
+        }
+      }, [autoRun, running])
+
       useEffect(() => {
         if (autoRun === null) return
         if (running !== false) return
@@ -253,7 +273,9 @@ window.__ModuleLoader__.load({
           if (!autoArmedRef.current) return
           inputActions.submit()
         })
-        setAutoRun(done >= autoRun.total ? null : { total: autoRun.total, done })
+        setAutoRun(done >= autoRun.total
+          ? { total: autoRun.total, done, finishing: true }
+          : { total: autoRun.total, done })
       }, [autoRun, running, pendingInteraction, items, draft, inputActions])
 
       // Stop a run that never receives another batch instead of hanging forever.
@@ -275,6 +297,7 @@ window.__ModuleLoader__.load({
         if (!validRounds || draft.trim() !== '') return
         autoArmedRef.current = true
         autoSubmittedRef.current = false
+        autoFinalRunningRef.current = false
         setAutoOpen(false)
         setAutoRun({ total: rounds, done: 0 })
       }
@@ -312,12 +335,15 @@ window.__ModuleLoader__.load({
       const tr = (key, fallback) => typeof t === 'function' ? t(key) : fallback
 
       if (autoActive) {
+        const progress = autoRun.finishing
+          ? tr('autoFinishing', 'Finishing round')
+          : tr('autoRunning', 'Auto-run')
         return h(React.Fragment, null,
           h('style', { key: 'style' }, CSS),
           h('div', { className: 'dsh-hints dsh-hints-auto-status-row', role: 'status' },
             h('span', { className: 'dsh-hints-auto-status' },
-              `${tr('autoRunning', 'Auto-run')} · ${autoRun.done}/${autoRun.total}`),
-            h('button', {
+              `${progress} · ${autoRun.done}/${autoRun.total}`),
+            autoRun.finishing ? null : h('button', {
               type: 'button',
               className: 'dsh-hints-auto-stop',
               onClick: stopAuto,
