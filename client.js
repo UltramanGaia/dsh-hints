@@ -89,7 +89,6 @@ window.__ModuleLoader__.load({
     const ENDPOINT = '/dsh-hints/suggest'
     const RETRY_DELAY_MS = 800
     const MAX_RETRIES = 6
-    const MAX_AUTO_ROUNDS = 10
 
     /**
      * Request suggestions for the Session's latest completed turn.
@@ -304,8 +303,8 @@ window.__ModuleLoader__.load({
 
       const visible = running === false && items.length > 0
       const autoActive = autoRun !== null
-      const rounds = Number.parseInt(autoRounds, 10)
-      const validRounds = Number.isInteger(rounds) && rounds >= 1 && rounds <= MAX_AUTO_ROUNDS
+      const rounds = Number(autoRounds)
+      const validRounds = Number.isSafeInteger(rounds) && rounds >= 1
 
       const startAuto = () => {
         if (!validRounds || draft.trim() !== '') return
@@ -445,7 +444,7 @@ window.__ModuleLoader__.load({
               className: 'dsh-hints-auto-input',
               type: 'number',
               min: 1,
-              max: MAX_AUTO_ROUNDS,
+              step: 1,
               value: autoRounds,
               autoFocus: true,
               onChange: (event) => setAutoRounds(event.target.value),
