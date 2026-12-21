@@ -66,7 +66,8 @@ window.__ModuleLoader__.load({
 .dsh-hints-auto{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:1.4;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
 .dsh-hints-auto:hover{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
 .dsh-hints-auto:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
-.dsh-hints-auto-panel{box-sizing:border-box;width:100%;margin-top:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
+.dsh-hints-dialog{box-sizing:border-box;width:340px;max-width:calc(100vw - 32px);padding:16px;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary)}
+.dsh-hints-dialog::backdrop{background:rgb(0 0 0 / 35%)}
 .dsh-hints-auto-title{margin-bottom:4px;font-size:13px;font-weight:500}
 .dsh-hints-auto-desc{margin:0 0 8px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5}
 .dsh-hints-auto-warn{margin:0 0 8px;color:var(--dsw-alias-state-warn-primary);font-size:12px;line-height:1.5}
@@ -165,6 +166,7 @@ window.__ModuleLoader__.load({
       const [autoRounds, setAutoRounds] = useState('3')
       const [autoRun, setAutoRun] = useState(null)
       const refreshController = useRef(null)
+      const autoDialogRef = useRef(null)
       const autoArmedRef = useRef(false)
       const autoSubmittedRef = useRef(false)
       const autoFinalRunningRef = useRef(false)
@@ -189,6 +191,18 @@ window.__ModuleLoader__.load({
         setAutoRun(null)
         setAutoOpen(false)
       }, [sessionId])
+
+      const closeAutoDialog = () => {
+        const dialog = autoDialogRef.current
+        if (dialog !== null && dialog.open) dialog.close()
+        setAutoOpen(false)
+      }
+
+      useEffect(() => {
+        if (!autoOpen) return
+        const dialog = autoDialogRef.current
+        if (dialog !== null && !dialog.open) dialog.showModal()
+      }, [autoOpen])
 
       useEffect(() => {
         const syncFocus = () => {
@@ -298,7 +312,7 @@ window.__ModuleLoader__.load({
         autoArmedRef.current = true
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
-        setAutoOpen(false)
+        closeAutoDialog()
         setAutoRun({ total: rounds, done: 0 })
       }
 
@@ -409,14 +423,18 @@ window.__ModuleLoader__.load({
             'aria-label': tr('autoRun', 'Auto-run'),
             'aria-expanded': autoOpen,
             onMouseDown: (event) => event.preventDefault(),
-            onClick: () => setAutoOpen(open => !open),
+            onClick: () => {
+              if (autoOpen) closeAutoDialog()
+              else setAutoOpen(true)
+            },
           }, playIcon, h('span', null, tr('autoRun', 'Auto-run')))),
-        autoOpen ? h('div', {
-          key: 'auto-panel',
-          className: 'dsh-hints-auto-panel',
-          role: 'dialog',
+        autoOpen ? h('dialog', {
+          key: 'auto-dialog',
+          ref: autoDialogRef,
+          className: 'dsh-hints-dialog',
           'aria-label': tr('autoTitle', 'Auto-run suggestions'),
-          onKeyDown: (event) => { if (event.key === 'Escape') setAutoOpen(false) },
+          onClose: () => setAutoOpen(false),
+          onClick: (event) => { if (event.target === autoDialogRef.current) closeAutoDialog() },
         },
         h('div', { className: 'dsh-hints-auto-title' }, tr('autoTitle', 'Auto-run suggestions')),
         h('p', { className: 'dsh-hints-auto-desc' }, tr('autoDescription', '')),
