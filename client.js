@@ -89,6 +89,42 @@ window.__ModuleLoader__.load({
     const ENDPOINT = '/dsh-hints/suggest'
     const RETRY_DELAY_MS = 800
     const MAX_RETRIES = 6
+    const AUTO_STORAGE_PREFIX = 'dsh-hints:auto:'
+    const AUTO_STORAGE_TTL_MS = 60 * 60 * 1000
+
+    function readAutoRun(sessionId) {
+      try {
+        const raw = window.sessionStorage.getItem(AUTO_STORAGE_PREFIX + sessionId)
+        if (raw === null) return null
+        const value = JSON.parse(raw)
+        if (!Number.isSafeInteger(value?.total) || value.total < 1) return null
+        if (!Number.isSafeInteger(value?.done) || value.done < 0 || value.done >= value.total) return null
+        if (!Number.isFinite(value?.updatedAt) || Date.now() - value.updatedAt > AUTO_STORAGE_TTL_MS) return null
+        return { total: value.total, done: value.done }
+      } catch {
+        return null
+      }
+    }
+
+    function writeAutoRun(sessionId, total, done) {
+      try {
+        window.sessionStorage.setItem(AUTO_STORAGE_PREFIX + sessionId, JSON.stringify({
+          total,
+          done,
+          updatedAt: Date.now(),
+        }))
+      } catch {
+        // Storage may be unavailable; auto-run still works for this page life.
+      }
+    }
+
+    function clearAutoRun(sessionId) {
+      try {
+        window.sessionStorage.removeItem(AUTO_STORAGE_PREFIX + sessionId)
+      } catch {
+        // Nothing to clear.
+      }
+    }
 
     /**
      * Request suggestions for the Session's latest completed turn.
@@ -174,6 +210,7 @@ window.__ModuleLoader__.load({
         autoArmedRef.current = false
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
+        clearAutoRun(sessionId)
         setAutoRun(null)
       }
 
@@ -182,13 +219,25 @@ window.__ModuleLoader__.load({
         autoArmedRef.current = false
       }, [])
 
-      // A Session switch reuses this component; drop any auto-run of the previous one.
+      // A Session switch reuses this component; stop the previous run and restore
+      // this Session's run after a page refresh (sessionStorage is per tab).
+      const sessionRef = useRef(sessionId)
       useEffect(() => {
+        if (sessionRef.current !== sessionId) {
+          clearAutoRun(sessionRef.current)
+          sessionRef.current = sessionId
+        }
         autoArmedRef.current = false
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
-        setAutoRun(null)
         setAutoOpen(false)
+        const stored = readAutoRun(sessionId)
+        if (stored === null) {
+          setAutoRun(null)
+        } else {
+          autoArmedRef.current = true
+          setAutoRun({ total: stored.total, done: stored.done })
+        }
       }, [sessionId])
 
       const closeAutoDialog = () => {
@@ -285,6 +334,8 @@ window.__ModuleLoader__.load({
         requestAnimationFrame(() => {
           if (!autoArmedRef.current) return
           inputActions.submit()
+          if (done < autoRun.total) writeAutoRun(sessionId, autoRun.total, done)
+          else clearAutoRun(sessionId)
         })
         setAutoRun(done >= autoRun.total
           ? { total: autoRun.total, done, finishing: true }
@@ -311,6 +362,7 @@ window.__ModuleLoader__.load({
         autoArmedRef.current = true
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
+        writeAutoRun(sessionId, rounds, 0)
         closeAutoDialog()
         setAutoRun({ total: rounds, done: 0 })
       }
