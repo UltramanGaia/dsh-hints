@@ -19,12 +19,30 @@ window.__ModuleLoader__.load({
       tab: 'Tab',
       firstHint: 'Press Tab to use the first suggestion',
       refresh: 'Try other suggestions',
+      autoRun: 'Auto-run',
+      autoTitle: 'Auto-run suggestions',
+      autoDescription: 'Sends the first suggestion automatically after each turn, for the selected number of rounds. It sends messages for you and spends tokens. Stops on approval requests, questions, long stalls, or when you press Stop.',
+      autoRounds: 'Rounds',
+      autoStart: 'Start',
+      autoCancel: 'Cancel',
+      autoRunning: 'Auto-run',
+      autoStop: 'Stop',
+      autoNeedEmpty: 'Clear the composer before starting.',
     }
     const zh = {
       group: '接下来可以这样问',
       tab: 'Tab',
       firstHint: '按 Tab 填入第一个建议',
       refresh: '换一批',
+      autoRun: '自动推进',
+      autoTitle: '自动推进',
+      autoDescription: '每轮结束后自动采用并发送第一条建议，持续指定轮数。会代替你发送消息并消耗 token；遇到审批、提问、长时间没有新建议或点击停止时结束。',
+      autoRounds: '轮数',
+      autoStart: '开始',
+      autoCancel: '取消',
+      autoRunning: '自动推进中',
+      autoStop: '停止',
+      autoNeedEmpty: '请先清空输入框再开始。',
     }
 
     const CSS = `
@@ -43,12 +61,32 @@ window.__ModuleLoader__.load({
 .dsh-hints-refresh:disabled{opacity:.6;cursor:default}
 .dsh-hints-spin{animation:dsh-hints-spin .9s linear infinite}
 @keyframes dsh-hints-spin{to{transform:rotate(360deg)}}
-@media (pointer:coarse){.dsh-hints-chip{min-height:44px}.dsh-hints-kbd{display:none}.dsh-hints-refresh{width:44px;height:44px}}
+.dsh-hints-auto{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:1.4;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+.dsh-hints-auto:hover{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
+.dsh-hints-auto:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.dsh-hints-auto-panel{box-sizing:border-box;width:100%;margin-top:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
+.dsh-hints-auto-title{margin-bottom:4px;font-size:13px;font-weight:500}
+.dsh-hints-auto-desc{margin:0 0 8px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.5}
+.dsh-hints-auto-warn{margin:0 0 8px;color:var(--dsw-alias-state-warn-primary);font-size:12px;line-height:1.5}
+.dsh-hints-auto-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.dsh-hints-auto-label{display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary);font-size:12px}
+.dsh-hints-auto-input{width:64px;padding:4px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}
+.dsh-hints-auto-start,.dsh-hints-auto-cancel,.dsh-hints-auto-stop{padding:5px 12px;border-radius:999px;font:inherit;font-size:12px;line-height:1.4;cursor:pointer}
+.dsh-hints-auto-start{border:1px solid var(--dsw-alias-brand-primary);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 16%,transparent);color:var(--dsw-alias-label-primary)}
+.dsh-hints-auto-start:disabled{opacity:.5;cursor:default}
+.dsh-hints-auto-cancel,.dsh-hints-auto-stop{border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-secondary)}
+.dsh-hints-auto-cancel:hover,.dsh-hints-auto-stop:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.dsh-hints-auto-cancel:focus-visible,.dsh-hints-auto-stop:focus-visible,.dsh-hints-auto-start:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.dsh-hints-auto-status-row{justify-content:center}
+.dsh-hints-auto-status{color:var(--dsw-alias-label-secondary);font-size:12px}
+.dsh-hints-auto-status::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--dsw-alias-brand-primary);vertical-align:middle}
+@media (pointer:coarse){.dsh-hints-chip{min-height:44px}.dsh-hints-kbd{display:none}.dsh-hints-refresh{width:44px;height:44px}.dsh-hints-auto{min-height:44px}}
 `
 
     const ENDPOINT = '/dsh-hints/suggest'
     const RETRY_DELAY_MS = 800
     const MAX_RETRIES = 6
+    const MAX_AUTO_ROUNDS = 10
 
     /**
      * Request suggestions for the Session's latest completed turn.
@@ -115,15 +153,37 @@ window.__ModuleLoader__.load({
     function Hints(props) {
       const { sessionId, inputActions, useInput, useSessionStatus, t } = props
       const draft = useInput(state => state.draft)
-      const running = useSessionStatus(statuses => statuses.get(sessionId)?.running)
+      const status = useSessionStatus(statuses => statuses.get(sessionId))
+      const running = status?.running
+      const pendingInteraction = status?.pendingInteraction
       const [items, setItems] = useState([])
       const [editorFocused, setEditorFocused] = useState(false)
       const [refreshing, setRefreshing] = useState(false)
+      const [autoOpen, setAutoOpen] = useState(false)
+      const [autoRounds, setAutoRounds] = useState('3')
+      const [autoRun, setAutoRun] = useState(null)
       const refreshController = useRef(null)
+      const autoArmedRef = useRef(false)
+      const autoSubmittedRef = useRef(false)
+
+      const stopAuto = () => {
+        autoArmedRef.current = false
+        autoSubmittedRef.current = false
+        setAutoRun(null)
+      }
 
       useEffect(() => () => {
         if (refreshController.current !== null) refreshController.current.abort()
+        autoArmedRef.current = false
       }, [])
+
+      // A Session switch reuses this component; drop any auto-run of the previous one.
+      useEffect(() => {
+        autoArmedRef.current = false
+        autoSubmittedRef.current = false
+        setAutoRun(null)
+        setAutoOpen(false)
+      }, [sessionId])
 
       useEffect(() => {
         const syncFocus = () => {
@@ -143,11 +203,11 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (running !== false) {
           setItems([])
+          setAutoOpen(false)
           return undefined
         }
         let cancelled = false
         const controller = new AbortController()
-        // A Session switch reuses this component; never show the previous Session's chips.
         setItems([])
         requestSuggestions(sessionId, controller.signal, 0).then((next) => {
           if (!cancelled) setItems(next)
@@ -165,7 +225,59 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, running])
 
+      // A new turn starts the next auto-run round; allow one submission per batch.
+      useEffect(() => {
+        if (running === true) autoSubmittedRef.current = false
+      }, [running])
+
+      useEffect(() => {
+        if (autoRun === null) return
+        if (pendingInteraction != null) stopAuto()
+      }, [autoRun, pendingInteraction])
+
+      useEffect(() => {
+        if (autoRun === null) return
+        if (running !== false) return
+        if (pendingInteraction != null) return
+        if (autoSubmittedRef.current) return
+        if (items.length === 0) return
+        if (draft.trim() !== '') {
+          stopAuto()
+          return
+        }
+        const text = items[0]
+        autoSubmittedRef.current = true
+        const done = autoRun.done + 1
+        inputActions.setDraft(text)
+        requestAnimationFrame(() => {
+          if (!autoArmedRef.current) return
+          inputActions.submit()
+        })
+        setAutoRun(done >= autoRun.total ? null : { total: autoRun.total, done })
+      }, [autoRun, running, pendingInteraction, items, draft, inputActions])
+
+      // Stop a run that never receives another batch instead of hanging forever.
+      useEffect(() => {
+        if (autoRun === null) return undefined
+        const timer = setTimeout(() => {
+          if (running === true) return
+          stopAuto()
+        }, 60_000)
+        return () => clearTimeout(timer)
+      }, [autoRun, running, items])
+
       const visible = running === false && items.length > 0
+      const autoActive = autoRun !== null
+      const rounds = Number.parseInt(autoRounds, 10)
+      const validRounds = Number.isInteger(rounds) && rounds >= 1 && rounds <= MAX_AUTO_ROUNDS
+
+      const startAuto = () => {
+        if (!validRounds || draft.trim() !== '') return
+        autoArmedRef.current = true
+        autoSubmittedRef.current = false
+        setAutoOpen(false)
+        setAutoRun({ total: rounds, done: 0 })
+      }
 
       useEffect(() => {
         if (!visible) return undefined
@@ -196,10 +308,33 @@ window.__ModuleLoader__.load({
         })
       }
 
-      if (!visible) return null
       const label = typeof t === 'function' ? t('group') : 'Suggested replies'
+      const tr = (key, fallback) => typeof t === 'function' ? t(key) : fallback
+
+      if (autoActive) {
+        return h(React.Fragment, null,
+          h('style', { key: 'style' }, CSS),
+          h('div', { className: 'dsh-hints dsh-hints-auto-status-row', role: 'status' },
+            h('span', { className: 'dsh-hints-auto-status' },
+              `${tr('autoRunning', 'Auto-run')} · ${autoRun.done}/${autoRun.total}`),
+            h('button', {
+              type: 'button',
+              className: 'dsh-hints-auto-stop',
+              onClick: stopAuto,
+            }, tr('autoStop', 'Stop'))),
+        )
+      }
+
+      if (!visible) return null
       const selectedIndex = items.indexOf(draft)
       const tabHint = editorFocused
+      const playIcon = h('svg', {
+        viewBox: '0 0 24 24',
+        width: 13,
+        height: 13,
+        fill: 'currentColor',
+        'aria-hidden': true,
+      }, h('path', { d: 'M8 5v14l11-7z' }))
       return h(React.Fragment, null,
         h('style', { key: 'style' }, CSS),
         h('div', { className: 'dsh-hints', role: 'group', 'aria-label': label },
@@ -214,14 +349,14 @@ window.__ModuleLoader__.load({
           },
           h('span', { className: 'dsh-hints-text' }, text),
           index === 0 && tabHint
-            ? h('kbd', { className: 'dsh-hints-kbd', 'aria-hidden': true }, typeof t === 'function' ? t('tab') : 'Tab')
+            ? h('kbd', { className: 'dsh-hints-kbd', 'aria-hidden': true }, tr('tab', 'Tab'))
             : null)),
           h('button', {
             key: 'refresh',
             type: 'button',
             className: 'dsh-hints-refresh',
-            title: typeof t === 'function' ? t('refresh') : 'Try other suggestions',
-            'aria-label': typeof t === 'function' ? t('refresh') : 'Try other suggestions',
+            title: tr('refresh', 'Try other suggestions'),
+            'aria-label': tr('refresh', 'Try other suggestions'),
             'aria-busy': refreshing,
             disabled: refreshing,
             onMouseDown: (event) => event.preventDefault(),
@@ -240,7 +375,50 @@ window.__ModuleLoader__.load({
           },
           h('path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }),
           h('path', { d: 'M21 3v6h-6' }))),
-        ))
+          h('button', {
+            key: 'auto',
+            type: 'button',
+            className: 'dsh-hints-auto',
+            title: tr('autoRun', 'Auto-run'),
+            'aria-label': tr('autoRun', 'Auto-run'),
+            'aria-expanded': autoOpen,
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: () => setAutoOpen(open => !open),
+          }, playIcon, h('span', null, tr('autoRun', 'Auto-run')))),
+        autoOpen ? h('div', {
+          key: 'auto-panel',
+          className: 'dsh-hints-auto-panel',
+          role: 'dialog',
+          'aria-label': tr('autoTitle', 'Auto-run suggestions'),
+          onKeyDown: (event) => { if (event.key === 'Escape') setAutoOpen(false) },
+        },
+        h('div', { className: 'dsh-hints-auto-title' }, tr('autoTitle', 'Auto-run suggestions')),
+        h('p', { className: 'dsh-hints-auto-desc' }, tr('autoDescription', '')),
+        draft.trim() !== '' ? h('p', { className: 'dsh-hints-auto-warn' }, tr('autoNeedEmpty', '')) : null,
+        h('div', { className: 'dsh-hints-auto-controls' },
+          h('label', { className: 'dsh-hints-auto-label' }, tr('autoRounds', 'Rounds'),
+            h('input', {
+              className: 'dsh-hints-auto-input',
+              type: 'number',
+              min: 1,
+              max: MAX_AUTO_ROUNDS,
+              value: autoRounds,
+              autoFocus: true,
+              onChange: (event) => setAutoRounds(event.target.value),
+              onKeyDown: (event) => { if (event.key === 'Enter') startAuto() },
+            })),
+          h('button', {
+            type: 'button',
+            className: 'dsh-hints-auto-start',
+            disabled: !validRounds || draft.trim() !== '',
+            onClick: startAuto,
+          }, tr('autoStart', 'Start')),
+          h('button', {
+            type: 'button',
+            className: 'dsh-hints-auto-cancel',
+            onClick: () => setAutoOpen(false),
+          }, tr('autoCancel', 'Cancel')))) : null,
+      )
     }
 
     return {
