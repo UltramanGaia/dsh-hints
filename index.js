@@ -13,6 +13,7 @@
 export const inject = ['llm', 'agents', 'webServer']
 
 const ROUTE_PATH = '/dsh-hints/suggest'
+const AUTO_ROUTE_PATH = '/dsh-hints/auto-run'
 const MAX_BODY_BYTES = 16 * 1024
 const GENERATION_TIMEOUT_MS = 30_000
 const TURN_CLOSE_WAIT_MS = 5_000
@@ -21,6 +22,10 @@ const MAX_REJECTED = 9
 const MAX_TRANSCRIPT_CHARS = 6_000
 const MAX_MESSAGE_CHARS = 1_500
 const GOAL_SETTLE_MS = 400
+const AUTO_UNIT_NAME = 'dsh_hints_auto'
+const AUTO_MAX_AGE_MS = 12 * 60 * 60 * 1000
+const AUTO_OWNER_STALE_MS = 25_000
+const AUTO_MAX_OWNER_LENGTH = 100
 
 const SYSTEM_PROMPT = [
   'You suggest what the user may want to say next in a conversation with an AI assistant.',
@@ -97,12 +102,256 @@ export function apply(ctx) {
     schedule(session, GOAL_SETTLE_MS)
   })
 
+  /** Lazily opened durable KV unit that stores auto-run progress. */
+  let autoStorePromise
+  const getAutoStore = () => {
+    if (autoStorePromise === undefined) {
+      autoStorePromise = openAutoStore(ctx).catch((error) => {
+        ctx.logger.warn('dsh-hints: auto-run storage unavailable', error)
+        autoStorePromise = null
+        return null
+      })
+    }
+    return autoStorePromise
+  }
+
+  ctx.effect(() => () => {
+    if (autoStorePromise) {
+      void autoStorePromise.then(store => store?.unit.close()).catch(() => {})
+    }
+  }, 'dsh-hints: auto-run storage')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: AUTO_ROUTE_PATH,
+    auth: 'required',
+    handler: (req, res, peer) => handleAutoRunRequest(getAutoStore, req, res, peer),
+  }), 'dsh-hints: auto-run route')
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
     auth: 'required',
     handler: (req, res, peer) => handleRequest(ctx, cache, req, res, peer),
   }), 'dsh-hints: suggestions route')
+}
+
+/**
+ * Open the durable KV unit through the mounted storage backend. Uses the
+ * domain-compatible JSON backend when present; returns null when the
+ * composition has no storage service or no KV facet.
+ * @param ctx - Host plugin context.
+ * @returns the store, or null when persistence is unavailable.
+ */
+async function openAutoStore(ctx) {
+  const storage = ctx.get('storage')
+  const names = storage?.backend?.names?.() ?? []
+  if (names.length === 0) return null
+  const backendName = names.includes('json') ? 'json' : names[0]
+  const kv = storage.backend.get(backendName)?.kv
+  if (kv === undefined) return null
+  const unit = await kv.open({
+    name: AUTO_UNIT_NAME,
+    version: 1,
+    tables: ['runs'],
+    hasGlobal: false,
+    layout: 'single',
+  })
+  const loaded = await unit.loadAll()
+  const records = new Map()
+  const now = Date.now()
+  for (const [key, value] of Object.entries(loaded.tables.runs ?? {})) {
+    const record = normalizeAutoRun(value, now)
+    if (record !== null) records.set(key, record)
+  }
+  const store = { unit, records, queue: Promise.resolve() }
+  store.write = (operation) => {
+    const next = store.queue.then(operation)
+    store.queue = next.catch(() => {})
+    return next
+  }
+  return store
+}
+
+/**
+ * Validate one stored/requested auto-run record.
+ * @param value - candidate record.
+ * @param now - current epoch milliseconds.
+ * @returns the normalized record, or null when invalid or expired.
+ */
+function normalizeAutoRun(value, now) {
+  if (value === null || typeof value !== 'object') return null
+  const { total, done, owner, updatedAt } = value
+  if (!Number.isSafeInteger(total) || total < 1) return null
+  if (!Number.isSafeInteger(done) || done < 0 || done >= total) return null
+  if (typeof owner !== 'string' || owner === '' || owner.length > AUTO_MAX_OWNER_LENGTH) return null
+  if (!Number.isFinite(updatedAt) || now - updatedAt > AUTO_MAX_AGE_MS) return null
+  return { total, done, owner, updatedAt }
+}
+
+/**
+ * Persist one record and mirror it in memory.
+ * @param store - opened auto-run store.
+ * @param sessionId - owning Session.
+ * @param record - normalized record.
+ */
+async function putAutoRun(store, sessionId, record) {
+  await store.write(async () => {
+    await store.unit.putRecord('runs', sessionId, record)
+    store.records.set(sessionId, record)
+  })
+}
+
+/**
+ * Remove one record and mirror it in memory.
+ * @param store - opened auto-run store.
+ * @param sessionId - owning Session.
+ */
+async function deleteAutoRun(store, sessionId) {
+  await store.write(async () => {
+    await store.unit.deleteRecord('runs', sessionId)
+    store.records.delete(sessionId)
+  })
+}
+
+/**
+ * Serve GET/POST /dsh-hints/auto-run for tab-owned auto-run progress.
+ * @param getAutoStore - lazy store opener.
+ * @param req - incoming request.
+ * @param res - outgoing response.
+ * @param peer - admitted connection peer.
+ */
+async function handleAutoRunRequest(getAutoStore, req, res, peer) {
+  if (peer?.principal?.kind !== 'owner') {
+    sendJson(res, 403, { ok: false, run: null })
+    return
+  }
+  const store = await getAutoStore()
+  if (store === null || store === undefined) {
+    // Persistence is optional; report success so a live auto-run keeps going.
+    sendJson(res, 200, { supported: false, ok: true, run: null })
+    return
+  }
+  await store.queue
+  const now = Date.now()
+
+  if (req.method === 'GET') {
+    const url = new URL(req.url ?? '/', 'http://auto-run.invalid')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    if (sessionId === '') {
+      sendJson(res, 400, { ok: false, run: null })
+      return
+    }
+    const run = store.records.get(sessionId)
+    if (run === undefined || now - run.updatedAt > AUTO_MAX_AGE_MS) {
+      if (run !== undefined) await deleteAutoRun(store, sessionId)
+      sendJson(res, 200, { supported: true, ok: true, run: null })
+      return
+    }
+    sendJson(res, 200, { supported: true, ok: true, run })
+    return
+  }
+
+  if (req.method !== 'POST') {
+    res.setHeader('allow', 'GET, POST')
+    sendJson(res, 405, { ok: false, run: null })
+    return
+  }
+
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch {
+    sendJson(res, 400, { ok: false, run: null })
+    return
+  }
+  const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+  const owner = typeof body?.owner === 'string' && body.owner !== ''
+    && body.owner.length <= AUTO_MAX_OWNER_LENGTH ? body.owner : ''
+  const action = body?.action
+  if (sessionId === '' || owner === '' || typeof action !== 'string') {
+    sendJson(res, 400, { ok: false, run: null })
+    return
+  }
+
+  const current = store.records.get(sessionId)
+  if (current !== undefined && now - current.updatedAt > AUTO_MAX_AGE_MS) {
+    await deleteAutoRun(store, sessionId)
+  }
+  const existing = store.records.get(sessionId)
+
+  if (action === 'start') {
+    const total = body?.total
+    if (!Number.isSafeInteger(total) || total < 1) {
+      sendJson(res, 400, { ok: false, run: null })
+      return
+    }
+    const record = { total, done: 0, owner, updatedAt: now }
+    await putAutoRun(store, sessionId, record)
+    sendJson(res, 200, { ok: true, run: record })
+    return
+  }
+
+  if (action === 'claim') {
+    if (existing === undefined) {
+      sendJson(res, 200, { ok: false, reason: 'missing', run: null })
+      return
+    }
+    if (existing.owner !== owner && now - existing.updatedAt <= AUTO_OWNER_STALE_MS) {
+      sendJson(res, 200, { ok: false, reason: 'busy', run: existing })
+      return
+    }
+    const record = { ...existing, owner, updatedAt: now }
+    await putAutoRun(store, sessionId, record)
+    sendJson(res, 200, { ok: true, run: record })
+    return
+  }
+
+  if (action === 'heartbeat') {
+    if (existing === undefined || existing.owner !== owner) {
+      sendJson(res, 200, { ok: false, reason: 'owner', run: existing ?? null })
+      return
+    }
+    const record = { ...existing, updatedAt: now }
+    await putAutoRun(store, sessionId, record)
+    sendJson(res, 200, { ok: true, run: record })
+    return
+  }
+
+  if (action === 'progress') {
+    if (existing === undefined || existing.owner !== owner) {
+      sendJson(res, 200, { ok: false, reason: 'owner', run: existing ?? null })
+      return
+    }
+    const total = body?.total
+    const done = body?.done
+    if (!Number.isSafeInteger(total) || total < 1
+      || !Number.isSafeInteger(done) || done < 0 || done > total) {
+      sendJson(res, 400, { ok: false, run: null })
+      return
+    }
+    if (done >= total) {
+      await deleteAutoRun(store, sessionId)
+      sendJson(res, 200, { ok: true, run: null })
+      return
+    }
+    const record = { ...existing, total, done, owner, updatedAt: now }
+    await putAutoRun(store, sessionId, record)
+    sendJson(res, 200, { ok: true, run: record })
+    return
+  }
+
+  if (action === 'stop') {
+    if (existing !== undefined && existing.owner !== owner) {
+      sendJson(res, 200, { ok: false, reason: 'owner', run: existing })
+      return
+    }
+    if (existing !== undefined) await deleteAutoRun(store, sessionId)
+    sendJson(res, 200, { ok: true, run: null })
+    return
+  }
+
+  sendJson(res, 400, { ok: false, run: null })
 }
 
 /**

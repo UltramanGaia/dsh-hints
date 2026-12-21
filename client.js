@@ -87,43 +87,51 @@ window.__ModuleLoader__.load({
 `
 
     const ENDPOINT = '/dsh-hints/suggest'
+    const AUTO_ENDPOINT = '/dsh-hints/auto-run'
+    const AUTO_TAB_KEY = 'dsh-hints:tab-id'
     const RETRY_DELAY_MS = 800
     const MAX_RETRIES = 6
-    const AUTO_STORAGE_PREFIX = 'dsh-hints:auto:'
-    const AUTO_STORAGE_TTL_MS = 60 * 60 * 1000
 
-    function readAutoRun(sessionId) {
+    /** Stable per-tab id that survives a page refresh but not a new tab. */
+    let tabIdCache = null
+    function currentTabId() {
+      if (tabIdCache !== null) return tabIdCache
       try {
-        const raw = window.sessionStorage.getItem(AUTO_STORAGE_PREFIX + sessionId)
-        if (raw === null) return null
-        const value = JSON.parse(raw)
-        if (!Number.isSafeInteger(value?.total) || value.total < 1) return null
-        if (!Number.isSafeInteger(value?.done) || value.done < 0 || value.done >= value.total) return null
-        if (!Number.isFinite(value?.updatedAt) || Date.now() - value.updatedAt > AUTO_STORAGE_TTL_MS) return null
-        return { total: value.total, done: value.done }
+        const stored = window.sessionStorage.getItem(AUTO_TAB_KEY)
+        if (stored !== null && stored !== '') {
+          tabIdCache = stored
+          return stored
+        }
+        const created = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+        window.sessionStorage.setItem(AUTO_TAB_KEY, created)
+        tabIdCache = created
       } catch {
-        return null
+        tabIdCache = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
       }
+      return tabIdCache
     }
 
-    function writeAutoRun(sessionId, total, done) {
-      try {
-        window.sessionStorage.setItem(AUTO_STORAGE_PREFIX + sessionId, JSON.stringify({
-          total,
-          done,
-          updatedAt: Date.now(),
-        }))
-      } catch {
-        // Storage may be unavailable; auto-run still works for this page life.
-      }
-    }
-
-    function clearAutoRun(sessionId) {
-      try {
-        window.sessionStorage.removeItem(AUTO_STORAGE_PREFIX + sessionId)
-      } catch {
-        // Nothing to clear.
-      }
+    /**
+     * Read or write the durable auto-run record on the Host.
+     * @param method - GET or POST.
+     * @param payload - query/session fields.
+     * @returns the parsed reply, or null on transport failure.
+     */
+    async function autoRunRequest(method, payload) {
+      const url = new URL(AUTO_ENDPOINT, window.location.origin)
+      if (method === 'GET') url.searchParams.set('sessionId', payload.sessionId)
+      const response = await fetch(url.href, method === 'GET'
+        ? { method: 'GET', credentials: 'same-origin' }
+        : {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+            credentials: 'same-origin',
+          })
+      if (!response.ok) return null
+      return response.json()
     }
 
     /**
@@ -205,12 +213,14 @@ window.__ModuleLoader__.load({
       const autoArmedRef = useRef(false)
       const autoSubmittedRef = useRef(false)
       const autoFinalRunningRef = useRef(false)
+      const tabId = useRef(null)
+      if (tabId.current === null) tabId.current = currentTabId()
 
       const stopAuto = () => {
         autoArmedRef.current = false
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
-        clearAutoRun(sessionId)
+        void autoRunRequest('POST', { action: 'stop', sessionId, owner: tabId.current })
         setAutoRun(null)
       }
 
@@ -219,25 +229,39 @@ window.__ModuleLoader__.load({
         autoArmedRef.current = false
       }, [])
 
-      // A Session switch reuses this component; stop the previous run and restore
-      // this Session's run after a page refresh (sessionStorage is per tab).
-      const sessionRef = useRef(sessionId)
+      // A Session switch reuses this component; restore a durable run owned by
+      // this tab (a refresh keeps the same tab id) or claim a stale one.
+      const autoTouchedRef = useRef(false)
       useEffect(() => {
-        if (sessionRef.current !== sessionId) {
-          clearAutoRun(sessionRef.current)
-          sessionRef.current = sessionId
-        }
+        let cancelled = false
+        autoTouchedRef.current = false
         autoArmedRef.current = false
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
         setAutoOpen(false)
-        const stored = readAutoRun(sessionId)
-        if (stored === null) {
-          setAutoRun(null)
-        } else {
-          autoArmedRef.current = true
-          setAutoRun({ total: stored.total, done: stored.done })
-        }
+        setAutoRun(null)
+        void (async () => {
+          try {
+            const data = await autoRunRequest('GET', { sessionId })
+            if (cancelled || autoTouchedRef.current || data?.run == null) return
+            const { total, done, owner } = data.run
+            if (!Number.isSafeInteger(total) || !Number.isSafeInteger(done)
+              || done < 0 || done >= total) return
+            if (owner !== tabId.current) {
+              const claimed = await autoRunRequest('POST', {
+                action: 'claim',
+                sessionId,
+                owner: tabId.current,
+              })
+              if (cancelled || claimed?.ok !== true) return
+            }
+            autoArmedRef.current = true
+            setAutoRun({ total, done })
+          } catch {
+            // Persistence is optional; the current page still works.
+          }
+        })()
+        return () => { cancelled = true }
       }, [sessionId])
 
       const closeAutoDialog = () => {
@@ -334,13 +358,36 @@ window.__ModuleLoader__.load({
         requestAnimationFrame(() => {
           if (!autoArmedRef.current) return
           inputActions.submit()
-          if (done < autoRun.total) writeAutoRun(sessionId, autoRun.total, done)
-          else clearAutoRun(sessionId)
+          void autoRunRequest('POST', {
+            action: 'progress',
+            sessionId,
+            total: autoRun.total,
+            done,
+            owner: tabId.current,
+          })
         })
         setAutoRun(done >= autoRun.total
           ? { total: autoRun.total, done, finishing: true }
           : { total: autoRun.total, done })
       }, [autoRun, running, pendingInteraction, items, draft, inputActions])
+
+      // Keep the Host record fresh while this tab owns the run.
+      useEffect(() => {
+        if (autoRun === null) return undefined
+        const timer = setInterval(() => {
+          void autoRunRequest('POST', {
+            action: 'heartbeat',
+            sessionId,
+            owner: tabId.current,
+          }).then((data) => {
+            if (data !== null && data?.ok === false) {
+              autoArmedRef.current = false
+              setAutoRun(null)
+            }
+          }).catch(() => {})
+        }, 10_000)
+        return () => clearInterval(timer)
+      }, [autoRun, sessionId])
 
       // Stop a run that never receives another batch instead of hanging forever.
       useEffect(() => {
@@ -362,7 +409,13 @@ window.__ModuleLoader__.load({
         autoArmedRef.current = true
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
-        writeAutoRun(sessionId, rounds, 0)
+        autoTouchedRef.current = true
+        void autoRunRequest('POST', {
+          action: 'start',
+          sessionId,
+          total: rounds,
+          owner: tabId.current,
+        })
         closeAutoDialog()
         setAutoRun({ total: rounds, done: 0 })
       }
