@@ -215,6 +215,8 @@ window.__ModuleLoader__.load({
       const autoFinalRunningRef = useRef(false)
       const tabId = useRef(null)
       if (tabId.current === null) tabId.current = currentTabId()
+      const autoRunRef = useRef(null)
+      autoRunRef.current = autoRun
 
       const stopAuto = () => {
         autoArmedRef.current = false
@@ -298,15 +300,32 @@ window.__ModuleLoader__.load({
           return undefined
         }
         let cancelled = false
+        let retryTimer = null
+        let attempts = 0
         const controller = new AbortController()
         setItems([])
-        requestSuggestions(sessionId, controller.signal, 0).then((next) => {
-          if (!cancelled) setItems(next)
-        }).catch(() => {
-          if (!cancelled) setItems([])
-        })
+        const load = async () => {
+          try {
+            const next = await requestSuggestions(sessionId, controller.signal, 0)
+            if (cancelled) return
+            if (next.length > 0) {
+              setItems(next)
+              return
+            }
+            setItems([])
+            // A transient generation failure must not end a long auto-run.
+            if (autoRunRef.current !== null && attempts < 3) {
+              attempts += 1
+              retryTimer = setTimeout(() => { if (!cancelled) void load() }, 5_000)
+            }
+          } catch {
+            if (!cancelled) setItems([])
+          }
+        }
+        void load()
         return () => {
           cancelled = true
+          if (retryTimer !== null) clearTimeout(retryTimer)
           controller.abort()
           if (refreshController.current !== null) {
             refreshController.current.abort()
@@ -395,7 +414,7 @@ window.__ModuleLoader__.load({
         const timer = setTimeout(() => {
           if (running === true) return
           stopAuto()
-        }, 60_000)
+        }, 5 * 60_000)
         return () => clearTimeout(timer)
       }, [autoRun, running, items])
 
