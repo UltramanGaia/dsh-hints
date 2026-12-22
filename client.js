@@ -202,7 +202,6 @@ window.__ModuleLoader__.load({
       const draft = useInput(state => state.draft)
       const status = useSessionStatus(statuses => statuses.get(sessionId))
       const running = status?.running
-      const pendingInteraction = status?.pendingInteraction
       const [items, setItems] = useState([])
       const [editorFocused, setEditorFocused] = useState(false)
       const [refreshing, setRefreshing] = useState(false)
@@ -211,63 +210,10 @@ window.__ModuleLoader__.load({
       const [autoRun, setAutoRun] = useState(null)
       const refreshController = useRef(null)
       const autoDialogRef = useRef(null)
-      const autoArmedRef = useRef(false)
-      const autoSubmittedRef = useRef(false)
-      const autoFinalRunningRef = useRef(false)
       const tabId = useRef(null)
       if (tabId.current === null) tabId.current = currentTabId()
-      const autoRunRef = useRef(null)
-      autoRunRef.current = autoRun
 
-      const stopAuto = (keepRecord = false) => {
-        autoArmedRef.current = false
-        autoSubmittedRef.current = false
-        autoFinalRunningRef.current = false
-        if (!keepRecord) {
-          void autoRunRequest('POST', { action: 'stop', sessionId, owner: tabId.current })
-        }
-        setAutoRun(null)
-      }
-
-      useEffect(() => () => {
-        if (refreshController.current !== null) refreshController.current.abort()
-        autoArmedRef.current = false
-      }, [])
-
-      // A Session switch reuses this component; restore a durable run owned by
-      // this tab (a refresh keeps the same tab id) or claim a stale one.
-      const autoTouchedRef = useRef(false)
-      useEffect(() => {
-        let cancelled = false
-        autoTouchedRef.current = false
-        autoArmedRef.current = false
-        autoSubmittedRef.current = false
-        autoFinalRunningRef.current = false
-        setAutoOpen(false)
-        setAutoRun(null)
-        void (async () => {
-          try {
-            const data = await autoRunRequest('GET', { sessionId })
-            if (cancelled || autoTouchedRef.current || data?.run == null) return
-            const { total, done, owner } = data.run
-            if (!Number.isSafeInteger(total) || !Number.isSafeInteger(done)
-              || done < 0 || done >= total) return
-            if (owner !== tabId.current) {
-              const claimed = await autoRunRequest('POST', {
-                action: 'claim',
-                sessionId,
-                owner: tabId.current,
-              })
-              if (cancelled || claimed?.ok !== true) return
-            }
-            autoArmedRef.current = true
-            setAutoRun({ total, done })
-          } catch {
-            // Persistence is optional; the current page still works.
-          }
-        })()
-        return () => { cancelled = true }
-      }, [sessionId])
+      const tr = (key, fallback) => typeof t === 'function' ? t(key) : fallback
 
       const closeAutoDialog = () => {
         const dialog = autoDialogRef.current
@@ -280,6 +226,16 @@ window.__ModuleLoader__.load({
         const dialog = autoDialogRef.current
         if (dialog !== null && !dialog.open) dialog.showModal()
       }, [autoOpen])
+
+      useEffect(() => () => {
+        if (refreshController.current !== null) refreshController.current.abort()
+      }, [])
+
+      useEffect(() => {
+        setItems([])
+        setAutoRun(null)
+        setAutoOpen(false)
+      }, [sessionId])
 
       useEffect(() => {
         const syncFocus = () => {
@@ -296,6 +252,7 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // Suggestions for the row itself; auto-run generation happens on the Host.
       useEffect(() => {
         if (running !== false) {
           setItems([])
@@ -316,8 +273,7 @@ window.__ModuleLoader__.load({
               return
             }
             setItems([])
-            // A transient generation failure must not end a long auto-run.
-            if (autoRunRef.current !== null && attempts < AUTO_RETRY_DELAYS.length) {
+            if (attempts < AUTO_RETRY_DELAYS.length) {
               const delay = AUTO_RETRY_DELAYS[attempts]
               attempts += 1
               retryTimer = setTimeout(() => { if (!cancelled) void load() }, delay)
@@ -339,89 +295,31 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, running])
 
-      // A new turn starts the next auto-run round; allow one submission per batch.
+      // The Host drives the rounds; the page only observes the durable record.
       useEffect(() => {
-        if (running === true) autoSubmittedRef.current = false
-      }, [running])
-
-      useEffect(() => {
-        if (autoRun === null) return
-        if (pendingInteraction != null) stopAuto()
-      }, [autoRun, pendingInteraction])
-
-      // Keep the final round's status until that answer finishes, then release it
-      // so the next batch can render.
-      useEffect(() => {
-        if (autoRun === null || !autoRun.finishing) return
-        if (running === true) {
-          autoFinalRunningRef.current = true
-          return
-        }
-        if (running === false && autoFinalRunningRef.current) {
-          autoFinalRunningRef.current = false
-          autoSubmittedRef.current = false
-          setAutoRun(null)
-        }
-      }, [autoRun, running])
-
-      useEffect(() => {
-        if (autoRun === null) return
-        if (running !== false) return
-        if (pendingInteraction != null) return
-        if (autoSubmittedRef.current) return
-        if (items.length === 0) return
-        if (draft.trim() !== '') {
-          stopAuto()
-          return
-        }
-        const text = items[0]
-        autoSubmittedRef.current = true
-        const done = autoRun.done + 1
-        inputActions.setDraft(text)
-        requestAnimationFrame(() => {
-          if (!autoArmedRef.current) return
-          inputActions.submit()
-          void autoRunRequest('POST', {
-            action: 'progress',
-            sessionId,
-            total: autoRun.total,
-            done,
-            owner: tabId.current,
-          })
-        })
-        setAutoRun(done >= autoRun.total
-          ? { total: autoRun.total, done, finishing: true }
-          : { total: autoRun.total, done })
-      }, [autoRun, running, pendingInteraction, items, draft, inputActions])
-
-      // Keep the Host record fresh while this tab owns the run.
-      useEffect(() => {
-        if (autoRun === null) return undefined
-        const timer = setInterval(() => {
-          void autoRunRequest('POST', {
-            action: 'heartbeat',
-            sessionId,
-            owner: tabId.current,
-          }).then((data) => {
-            if (data !== null && data?.ok === false) {
-              autoArmedRef.current = false
+        let cancelled = false
+        const load = async () => {
+          try {
+            const data = await autoRunRequest('GET', { sessionId })
+            if (cancelled) return
+            const run = data?.run
+            if (run && Number.isSafeInteger(run.total) && Number.isSafeInteger(run.done)
+              && run.done >= 0 && run.done <= run.total) {
+              setAutoRun({ total: run.total, done: run.done })
+            } else {
               setAutoRun(null)
             }
-          }).catch(() => {})
-        }, 10_000)
-        return () => clearInterval(timer)
-      }, [autoRun, sessionId])
-
-      // Stop a run that never receives another batch instead of hanging forever.
-      useEffect(() => {
-        if (autoRun === null) return undefined
-        const timer = setTimeout(() => {
-          if (running === true) return
-          // Pause with the durable record intact so a later page can resume.
-          stopAuto(true)
-        }, 12 * 60_000)
-        return () => clearTimeout(timer)
-      }, [autoRun, running, items])
+          } catch {
+            if (!cancelled) setAutoRun(null)
+          }
+        }
+        void load()
+        const timer = setInterval(load, 3_000)
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+        }
+      }, [sessionId])
 
       const visible = running === false && items.length > 0
       const autoActive = autoRun !== null
@@ -430,10 +328,6 @@ window.__ModuleLoader__.load({
 
       const startAuto = () => {
         if (!validRounds || draft.trim() !== '') return
-        autoArmedRef.current = true
-        autoSubmittedRef.current = false
-        autoFinalRunningRef.current = false
-        autoTouchedRef.current = true
         void autoRunRequest('POST', {
           action: 'start',
           sessionId,
@@ -442,6 +336,15 @@ window.__ModuleLoader__.load({
         })
         closeAutoDialog()
         setAutoRun({ total: rounds, done: 0 })
+      }
+
+      const stopAuto = () => {
+        void autoRunRequest('POST', {
+          action: 'stop',
+          sessionId,
+          owner: tabId.current,
+        })
+        setAutoRun(null)
       }
 
       useEffect(() => {
@@ -473,11 +376,9 @@ window.__ModuleLoader__.load({
         })
       }
 
-      const label = typeof t === 'function' ? t('group') : 'Suggested replies'
-      const tr = (key, fallback) => typeof t === 'function' ? t(key) : fallback
-
       if (autoActive) {
-        const progress = autoRun.finishing
+        const finishing = autoRun.done >= autoRun.total
+        const progress = finishing
           ? tr('autoFinishing', 'Finishing round')
           : tr('autoRunning', 'Auto-run')
         return h(React.Fragment, null,
@@ -485,7 +386,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsh-hints dsh-hints-auto-status-row', role: 'status' },
             h('span', { className: 'dsh-hints-auto-status' },
               `${progress} · ${autoRun.done}/${autoRun.total}`),
-            autoRun.finishing ? null : h('button', {
+            finishing ? null : h('button', {
               type: 'button',
               className: 'dsh-hints-auto-stop',
               onClick: stopAuto,
@@ -494,6 +395,7 @@ window.__ModuleLoader__.load({
       }
 
       if (!visible) return null
+      const label = tr('group', 'Suggested replies')
       const selectedIndex = items.indexOf(draft)
       const tabHint = editorFocused
       const playIcon = h('svg', {

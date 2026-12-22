@@ -9,6 +9,8 @@
  * twice for one turn.
  */
 
+import { randomUUID } from 'node:crypto'
+
 /** Services the endpoint needs. */
 export const inject = ['llm', 'agents', 'webServer']
 
@@ -26,6 +28,8 @@ const AUTO_UNIT_NAME = 'dsh_hints_auto'
 const AUTO_MAX_AGE_MS = 12 * 60 * 60 * 1000
 const AUTO_OWNER_STALE_MS = 25_000
 const AUTO_MAX_OWNER_LENGTH = 100
+const AUTO_DRIVE_RETRY_MS = 60_000
+const AUTO_PENDING_TIMEOUT_MS = 120_000
 
 const SYSTEM_PROMPT = [
   'You suggest what the user may want to say next in a conversation with an AI assistant.',
@@ -76,11 +80,16 @@ export function apply(ctx) {
   }, 'dsh-hints: suggestion cache')
 
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'user/message') {
+      handleAutoUserMessage(session, event)
+      return
+    }
     if (event.type === 'turn/start') {
       cancel(session.id)
       return
     }
     if (event.type !== 'turn/end') return
+    void handleAutoTurnEnd(session)
     if (session.header.origin === 'subagent') return
     const agent = ctx.agents.get(session.id)
     if (agent === undefined) return
@@ -100,6 +109,7 @@ export function apply(ctx) {
     if (willAutoContinue(ctx, agent)) return
     if (ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null) return
     schedule(session, GOAL_SETTLE_MS)
+    scheduleAutoDrive(session.id, GOAL_SETTLE_MS)
   })
 
   /** Lazily opened durable KV unit that stores auto-run progress. */
@@ -121,11 +131,172 @@ export function apply(ctx) {
     }
   }, 'dsh-hints: auto-run storage')
 
+  /** sessionId -> timer for the next Host-driven round. */
+  const autoTimers = new Map()
+  /** sessionId -> the user message the Host queued and has not seen claimed yet. */
+  const autoPending = new Map()
+  /** Sessions with a drive call currently in flight. */
+  const autoDriving = new Set()
+
+  const cancelAutoDrive = (sessionId) => {
+    const timer = autoTimers.get(sessionId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    autoTimers.delete(sessionId)
+  }
+
+  const scheduleAutoDrive = (sessionId, delayMs = 0) => {
+    cancelAutoDrive(sessionId)
+    const timer = setTimeout(() => {
+      autoTimers.delete(sessionId)
+      void driveAutoRun(sessionId)
+    }, delayMs)
+    autoTimers.set(sessionId, timer)
+  }
+
+  const stopAutoRunRecord = async (sessionId) => {
+    cancelAutoDrive(sessionId)
+    autoPending.delete(sessionId)
+    const store = await getAutoStore()
+    if (store === null || store === undefined) return
+    await store.queue
+    if (store.records.has(sessionId)) await deleteAutoRun(store, sessionId)
+  }
+
+  const driveAutoRun = async (sessionId) => {
+    if (autoDriving.has(sessionId)) return
+    autoDriving.add(sessionId)
+    try {
+      const agent = ctx.agents.get(sessionId)
+      if (agent === undefined) {
+        scheduleAutoDrive(sessionId, 10_000)
+        return
+      }
+      const session = agent.session
+      if (session.header.origin === 'subagent') return
+      if (ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null) {
+        scheduleAutoDrive(sessionId, 1_000)
+        return
+      }
+      if (willAutoContinue(ctx, agent)) {
+        scheduleAutoDrive(sessionId, 5_000)
+        return
+      }
+
+      const store = await getAutoStore()
+      if (store === null || store === undefined) return
+      await store.queue
+      const record = store.records.get(sessionId)
+      if (record === undefined) return
+      if (Date.now() - record.updatedAt > AUTO_MAX_AGE_MS) {
+        await deleteAutoRun(store, sessionId)
+        return
+      }
+      if (record.done >= record.total) {
+        await deleteAutoRun(store, sessionId)
+        return
+      }
+
+      const memoryPending = autoPending.get(sessionId)
+      if (memoryPending !== undefined && Date.now() - memoryPending.at < AUTO_PENDING_TIMEOUT_MS) return
+      if (typeof record.pending === 'string' && record.pending !== '') {
+        if (Date.now() - record.updatedAt < AUTO_PENDING_TIMEOUT_MS) return
+        await putAutoRun(store, sessionId, { ...record, updatedAt: Date.now(), pending: '' })
+      }
+
+      const result = await suggestionsFor(ctx, cache, agent)
+      const suggestions = Array.isArray(result?.suggestions) ? result.suggestions : []
+      if (suggestions.length === 0) {
+        scheduleAutoDrive(sessionId, AUTO_DRIVE_RETRY_MS)
+        return
+      }
+
+      const text = suggestions[0]
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' },
+      })
+      autoPending.set(sessionId, { text: text.trim(), at: Date.now() })
+      const next = { ...record, done: record.done + 1, updatedAt: Date.now(), pending: text }
+      await putAutoRun(store, sessionId, next)
+    } catch (error) {
+      ctx.logger.warn('dsh-hints: auto-run drive failed', error)
+      scheduleAutoDrive(sessionId, AUTO_DRIVE_RETRY_MS)
+    } finally {
+      autoDriving.delete(sessionId)
+    }
+  }
+
+  const handleAutoTurnEnd = async (session) => {
+    const sessionId = session.id
+    autoPending.delete(sessionId)
+    const store = await getAutoStore()
+    if (store === null || store === undefined) return
+    await store.queue
+    let record = store.records.get(sessionId)
+    if (record === undefined) return
+    if (typeof record.pending === 'string' && record.pending !== '') {
+      record = { ...record, pending: '' }
+      await putAutoRun(store, sessionId, record)
+    }
+    const agent = ctx.agents.get(sessionId)
+    if (agent !== undefined && willAutoContinue(ctx, agent)) return
+    if (record.done >= record.total) {
+      await deleteAutoRun(store, sessionId)
+      return
+    }
+    scheduleAutoDrive(sessionId, 0)
+  }
+
+  const handleAutoUserMessage = (session, event) => {
+    const source = event.data?.source
+    if (source?.kind !== 'user') return
+    const pending = autoPending.get(session.id)
+    const text = textOfContent(event.data?.content).trim()
+    if (pending !== undefined && text === pending.text) {
+      autoPending.delete(session.id)
+      return
+    }
+    // Composer submissions carry rpcId; a direct human message stops the run.
+    if (typeof source.rpcId === 'string') {
+      void stopAutoRunRecord(session.id)
+    }
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    scheduleAutoDrive(agent.session.id, 500)
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    cancelAutoDrive(agent.session.id)
+    autoPending.delete(agent.session.id)
+  })
+
+  ctx.effect(() => () => {
+    for (const timer of autoTimers.values()) clearTimeout(timer)
+    autoTimers.clear()
+    autoPending.clear()
+  }, 'dsh-hints: auto-run driver')
+
+  void getAutoStore().then((store) => {
+    if (store === null || store === undefined) return
+    for (const sessionId of store.records.keys()) scheduleAutoDrive(sessionId, 500)
+  })
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: AUTO_ROUTE_PATH,
     auth: 'required',
-    handler: (req, res, peer) => handleAutoRunRequest(getAutoStore, req, res, peer),
+    handler: (req, res, peer) => handleAutoRunRequest(getAutoStore, (sessionId, action) => {
+      if (action === 'stop') {
+        cancelAutoDrive(sessionId)
+        autoPending.delete(sessionId)
+      } else {
+        scheduleAutoDrive(sessionId, 0)
+      }
+    }, req, res, peer),
   }), 'dsh-hints: auto-run route')
 
   ctx.effect(() => ctx.webServer.register({
@@ -186,7 +357,8 @@ function normalizeAutoRun(value, now) {
   if (!Number.isSafeInteger(done) || done < 0 || done >= total) return null
   if (typeof owner !== 'string' || owner === '' || owner.length > AUTO_MAX_OWNER_LENGTH) return null
   if (!Number.isFinite(updatedAt) || now - updatedAt > AUTO_MAX_AGE_MS) return null
-  return { total, done, owner, updatedAt }
+  const pending = typeof value.pending === 'string' && value.pending !== '' ? value.pending : undefined
+  return { total, done, owner, updatedAt, ...pending === undefined ? {} : { pending } }
 }
 
 /**
@@ -221,7 +393,7 @@ async function deleteAutoRun(store, sessionId) {
  * @param res - outgoing response.
  * @param peer - admitted connection peer.
  */
-async function handleAutoRunRequest(getAutoStore, req, res, peer) {
+async function handleAutoRunRequest(getAutoStore, onChanged, req, res, peer) {
   if (peer?.principal?.kind !== 'owner') {
     sendJson(res, 403, { ok: false, run: null })
     return
@@ -288,6 +460,7 @@ async function handleAutoRunRequest(getAutoStore, req, res, peer) {
     }
     const record = { total, done: 0, owner, updatedAt: now }
     await putAutoRun(store, sessionId, record)
+    onChanged(sessionId, 'start')
     sendJson(res, 200, { ok: true, run: record })
     return
   }
@@ -347,6 +520,7 @@ async function handleAutoRunRequest(getAutoStore, req, res, peer) {
       return
     }
     if (existing !== undefined) await deleteAutoRun(store, sessionId)
+    onChanged(sessionId, 'stop')
     sendJson(res, 200, { ok: true, run: null })
     return
   }
