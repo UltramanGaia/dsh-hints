@@ -91,6 +91,7 @@ window.__ModuleLoader__.load({
     const AUTO_TAB_KEY = 'dsh-hints:tab-id'
     const RETRY_DELAY_MS = 800
     const MAX_RETRIES = 6
+    const AUTO_RETRY_DELAYS = [5_000, 10_000, 20_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000]
 
     /** Stable per-tab id that survives a page refresh but not a new tab. */
     let tabIdCache = null
@@ -218,11 +219,13 @@ window.__ModuleLoader__.load({
       const autoRunRef = useRef(null)
       autoRunRef.current = autoRun
 
-      const stopAuto = () => {
+      const stopAuto = (keepRecord = false) => {
         autoArmedRef.current = false
         autoSubmittedRef.current = false
         autoFinalRunningRef.current = false
-        void autoRunRequest('POST', { action: 'stop', sessionId, owner: tabId.current })
+        if (!keepRecord) {
+          void autoRunRequest('POST', { action: 'stop', sessionId, owner: tabId.current })
+        }
         setAutoRun(null)
       }
 
@@ -314,9 +317,10 @@ window.__ModuleLoader__.load({
             }
             setItems([])
             // A transient generation failure must not end a long auto-run.
-            if (autoRunRef.current !== null && attempts < 3) {
+            if (autoRunRef.current !== null && attempts < AUTO_RETRY_DELAYS.length) {
+              const delay = AUTO_RETRY_DELAYS[attempts]
               attempts += 1
-              retryTimer = setTimeout(() => { if (!cancelled) void load() }, 5_000)
+              retryTimer = setTimeout(() => { if (!cancelled) void load() }, delay)
             }
           } catch {
             if (!cancelled) setItems([])
@@ -413,8 +417,9 @@ window.__ModuleLoader__.load({
         if (autoRun === null) return undefined
         const timer = setTimeout(() => {
           if (running === true) return
-          stopAuto()
-        }, 5 * 60_000)
+          // Pause with the durable record intact so a later page can resume.
+          stopAuto(true)
+        }, 12 * 60_000)
         return () => clearTimeout(timer)
       }, [autoRun, running, items])
 
